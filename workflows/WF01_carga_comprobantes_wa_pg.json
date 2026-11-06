@@ -789,7 +789,9 @@
               "neverError": true
             }
           }
-        }
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
       },
       "id": "ns9",
       "name": "Enviar pago a Symphony (webhook)",
@@ -799,11 +801,17 @@
         3740,
         300
       ],
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REEMPLAZAR_CRED_SYMPHONY_WEBHOOK",
+          "name": "Symphony webhook pago-compra"
+        }
+      }
     },
     {
       "parameters": {
-        "jsCode": "// Junta los tres desenlaces (pendiente de datos / modo prueba / respuesta de Symphony) en un solo registro.\nconst prep = $('Preparar pago Symphony').first().json;\nconst inp = $input.first().json;\nconst p = prep.payload;\nconst money = '$' + Number(p.valor || 0).toLocaleString('es-CO');\nlet estado, texto, nota = '', http = '', respuesta = '';\nif (!prep.ok) {\n  estado = prep.estado;\n  if (estado === 'DUPLICADO') {\n    texto = 'ℹ️ ' + prep.id_doc + ': este pago ya se envió antes a Symphony (misma compra, valor y fecha). No se reenvía.';\n  } else {\n    texto = '⚠️ ' + prep.id_doc + ': no envié el pago a Symphony — ' + prep.motivos.join('; ') + '.';\n    nota = prep.motivos.join('; ');\n  }\n} else if (inp.statusCode === undefined && inp.error === undefined) {\n  estado = 'SIMULADO';\n  texto = '🧪 Modo prueba: el pago de la compra ' + p.compra_id + ' (' + money + ', cuenta ' + p.metodo_pago + ') quedó listo pero NO se envió a Symphony.';\n} else {\n  const code = Number(inp.statusCode);\n  http = isNaN(code) ? '' : String(code);\n  const body = typeof inp.body === 'string' ? inp.body : JSON.stringify(inp.body !== undefined ? inp.body : (inp.error || ''));\n  respuesta = String(body || '').slice(0, 500);\n  if (code >= 200 && code < 300) {\n    estado = 'ENVIADO';\n    texto = '📤 Pago enviado a Symphony · compra ' + p.compra_id + ' · ' + money + ' · cuenta ' + p.metodo_pago;\n  } else {\n    estado = 'ERROR';\n    texto = '❌ Symphony no aceptó el pago de la compra ' + p.compra_id + ' (' + money + ')' + (http ? ' — HTTP ' + http : '') + '. El comprobante ' + prep.id_doc + ' queda para revisar.';\n    nota = 'Symphony ' + (http || 'sin respuesta') + ': ' + respuesta.slice(0, 120);\n  }\n}\nreturn [{ json: { id_doc: prep.id_doc, estado, http, respuesta, nota, texto, payload_json: JSON.stringify(p) } }];"
+        "jsCode": "// Junta los tres desenlaces (pendiente de datos / modo prueba / respuesta de Symphony) en un solo registro.\nconst prep = $('Preparar pago Symphony').first().json;\nconst inp = $input.first().json;\nconst p = prep.payload;\nconst money = '$' + Number(p.valor || 0).toLocaleString('es-CO');\nlet estado, texto, nota = '', http = '', respuesta = '';\nif (!prep.ok) {\n  estado = prep.estado;\n  if (estado === 'DUPLICADO') {\n    texto = 'ℹ️ ' + prep.id_doc + ': este pago ya se envió antes a Symphony (misma compra, valor y fecha). No se reenvía.';\n  } else {\n    texto = '⚠️ ' + prep.id_doc + ': no envié el pago a Symphony — ' + prep.motivos.join('; ') + '.';\n    nota = prep.motivos.join('; ');\n  }\n} else if (inp.statusCode === undefined && inp.error === undefined) {\n  estado = 'SIMULADO';\n  texto = '🧪 Modo prueba · ' + prep.id_doc + ': el pago de la compra ' + p.compra_id + ' (' + money + ', cuenta ' + p.metodo_pago + ') quedó listo pero NO se envió a Symphony.';\n} else {\n  const code = Number(inp.statusCode);\n  http = isNaN(code) ? '' : String(code);\n  const body = typeof inp.body === 'string' ? inp.body : JSON.stringify(inp.body !== undefined ? inp.body : (inp.error || ''));\n  respuesta = String(body || '').slice(0, 500);\n  if (code >= 200 && code < 300) {\n    estado = 'ENVIADO';\n    texto = '✅ ' + prep.id_doc + ' · registrado también en Symphony · compra ' + p.compra_id + ' · ' + money + ' · cuenta ' + p.metodo_pago;\n  } else {\n    estado = 'ERROR';\n    texto = '❌ Symphony no aceptó el pago de la compra ' + p.compra_id + ' (' + money + ')' + (http ? ' — HTTP ' + http : '') + '. El comprobante ' + prep.id_doc + ' queda para revisar.';\n    nota = 'Symphony ' + (http || 'sin respuesta') + ': ' + respuesta.slice(0, 120);\n  }\n}\nreturn [{ json: { id_doc: prep.id_doc, estado, http, respuesta, nota, texto, payload_json: JSON.stringify(p) } }];"
       },
       "id": "ns10",
       "name": "Resolver envío Symphony",
@@ -863,7 +871,7 @@
     },
     {
       "parameters": {
-        "content": "## Rama: pago de cliente → Symphony\nCuando un COMPROBANTE_PAGO del grupo PAGOS ya tiene su ID de compra (en el caption, o en el mensaje que llega después), se envía a Symphony:\nPOST https://meup.co/webhook/pago-compra\n{\"compra_id\": 1234, \"valor\": 1500000, \"fecha\": \"2026-11-05\", \"metodo_pago\": \"8985\"}\n\n· metodo_pago = últimos 4 dígitos de la cuenta de MeUp que recibió el pago (debe existir en CAT_BANCOS).\n· Solo se envía con OCR de confianza ALTA y todos los datos completos; si no, queda symphony_estado = PENDIENTE_DATOS y el grupo recibe el motivo.\n· Antidoble envío: se 'reserva' el comprobante (ENVIANDO) antes del POST, y no se reenvía la misma compra+valor+fecha.\n· Interruptor: config SYMPHONY_PAGOS_ACTIVO. En 'false' (por defecto) todo corre pero NO se llama al webhook (estado SIMULADO).\n· Sin reintento automático del POST a propósito (podría duplicar el pago en Symphony). Los ERROR se revisan a mano.\nEstados en comprobantes_wa.symphony_estado: ENVIANDO · ENVIADO · ERROR · PENDIENTE_DATOS · SIMULADO · DUPLICADO",
+        "content": "## Rama: pago de cliente → Symphony\nCuando un COMPROBANTE_PAGO del grupo PAGOS ya tiene su ID de compra (en el caption, o en el mensaje que llega después), se envía a Symphony:\nPOST https://meup.co/webhook/pago-compra\n{\"compra_id\": 1234, \"valor\": 1500000, \"fecha\": \"2026-11-05\", \"metodo_pago\": \"8985\"}\n\n· metodo_pago = últimos 4 dígitos de la cuenta de MeUp que recibió el pago (debe existir en CAT_BANCOS).\n· Solo se envía con OCR de confianza ALTA y todos los datos completos; si no, queda symphony_estado = PENDIENTE_DATOS y el grupo recibe el motivo.\n· Antidoble envío: se 'reserva' el comprobante (ENVIANDO) antes del POST, y no se reenvía la misma compra+valor+fecha.\n· Interruptor: config SYMPHONY_PAGOS_ACTIVO. En 'false' (por defecto) todo corre pero NO se llama al webhook (estado SIMULADO).\n· Token: credencial de n8n 'Symphony webhook pago-compra' (tipo Header Auth). El token vive solo en n8n, nunca en este repo.\n· Sin reintento automático del POST a propósito (podría duplicar el pago en Symphony). Los ERROR se revisan a mano.\nEstados en comprobantes_wa.symphony_estado: ENVIANDO · ENVIADO · ERROR · PENDIENTE_DATOS · SIMULADO · DUPLICADO",
         "height": 380,
         "width": 520
       },

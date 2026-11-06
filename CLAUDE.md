@@ -564,5 +564,7 @@ Ver `docs/04_PLAN_IMPLEMENTACION_PASO_A_PASO.md` para el detalle histórico y
   SIMULADO · DUPLICADO (migración 0014, columnas `symphony_*` en `comprobantes_wa`).
 - Interruptor `config.SYMPHONY_PAGOS_ACTIVO` (arranca en `false` = modo prueba, estado SIMULADO, no llama al
   webhook). Activar: `update config set valor='true', updated_at=now() where parametro='SYMPHONY_PAGOS_ACTIVO';`
-- Pendiente: confirmar con quien administra el webhook si requiere token/cabecera de autenticación y qué responde
-  (hoy se asume HTTP 2xx = aceptado); barrido para reenviar `PENDIENTE_DATOS`/`ERROR` cuando se concilie el banco.
+- Token: el webhook lo exige; va en la credencial de n8n `Symphony webhook pago-compra` (tipo Header Auth, el
+  nombre de la cabecera lo define quien administra el webhook). Nunca en este repo. Mensaje al grupo cuando
+  funciona: `✅ WA-... · registrado también en Symphony · compra N · $valor · cuenta XXXX`.
+- Pendiente: confirmar qué responde el webhook (hoy se asume HTTP 2xx = aceptado); barrido para reenviar `PENDIENTE_DATOS`/`ERROR` cuando se concilie el banco.
