@@ -608,6 +608,273 @@
         1980,
         -420
       ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Tras registrar un comprobante: ¿es un pago de CLIENTE que ya trae el ID de la compra en el caption?\n// Si no, esta rama termina aquí (el ID puede llegar después en un mensaje aparte: ver 'ID para Symphony (vínculo)').\nconst f = $('Detectar copia de soporte').first().json;\nif (f.es_copia || f.GRUPO_ORIGEN !== 'PAGOS' || f.CLASIFICACION !== 'COMPROBANTE_PAGO' || !f.ID_COMPRA_INFORMADO) return [];\nreturn [{ json: { id_doc: f.ID_DOC } }];"
+      },
+      "id": "ns1",
+      "name": "ID para Symphony (registro)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// El asesor mandó el ID de la compra después del comprobante y ya se guardó en COMPROBANTES_WA.\nreturn [{ json: { id_doc: $('Vincular ID al último comprobante').first().json.ID_DOC } }];"
+      },
+      "id": "ns2",
+      "name": "ID para Symphony (vínculo)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select c.id_doc, c.grupo_origen, c.clasificacion, c.estado, c.ocr_valor, c.ocr_fecha_pago,\n       c.fecha_recibido::date as fecha_recibido, c.ocr_cuenta_destino, c.ocr_banco_destino, c.ocr_confianza,\n       c.id_compra_informado, c.symphony_estado,\n       (select m.cuenta from bancos_mov m where m.id_mov = c.id_mov_match) as cuenta_mov,\n       (select string_agg(right(b.codigo, 4), ',') from cat_bancos b\n         where b.activa and b.codigo ~ '[0-9]{4}$') as cuentas_meup,\n       (select count(*) from comprobantes_wa d\n         where d.id_doc <> c.id_doc and d.symphony_estado in ('ENVIADO', 'ENVIANDO')\n           and d.id_compra_informado = c.id_compra_informado and d.ocr_valor = c.ocr_valor\n           and d.ocr_fecha_pago is not distinct from c.ocr_fecha_pago) as ya_enviados,\n       exists (select 1 from compras_symphony s where s.id_compra = c.id_compra_informado) as compra_existe,\n       coalesce((select valor from config where parametro = 'SYMPHONY_PAGOS_ACTIVO'), 'false') as activo\nfrom comprobantes_wa c\nwhere c.id_doc = $1::text;",
+        "options": {
+          "queryReplacement": "={{ [$json.id_doc] }}"
+        }
+      },
+      "id": "ns3",
+      "name": "Leer pago para Symphony",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2420,
+        560
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REEMPLAZAR_CRED_POSTGRES",
+          "name": "Supabase MeUp Finanzas"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Valida el comprobante de pago de un cliente y arma el payload del webhook de Symphony.\n// Nunca adivina: si falta o es dudoso el valor, la fecha, el ID de compra o la cuenta de MeUp, NO envía.\nconst f = $input.first().json;\nif (!f || !f.id_doc) return [];\nif (f.symphony_estado === 'ENVIADO' || f.symphony_estado === 'ENVIANDO') return []; // ya enviado: silencioso\nif (f.grupo_origen !== 'PAGOS' || f.clasificacion !== 'COMPROBANTE_PAGO' || f.estado === 'COPIA_SOPORTE') return [];\nconst num = v => { const x = parseFloat(v); return isNaN(x) ? 0 : x; };\nconst valor = Math.round(num(f.ocr_valor) * 100) / 100;\nconst compra = parseInt(String(f.id_compra_informado || '').replace(/\\D/g, ''), 10);\nconst iso = v => { const s = String(v || '').slice(0, 10); return /^\\d{4}-\\d{2}-\\d{2}$/.test(s) ? s : ''; };\nconst fecha = iso(f.ocr_fecha_pago) || iso(f.fecha_recibido);\n// metodo_pago = últimos 4 dígitos de la cuenta de MeUp que recibió el pago, solo si coincide con CAT_BANCOS (8985, 3762, ...)\nconst cuentasMeup = String(f.cuentas_meup || '').split(',').filter(Boolean);\nconst ult4 = String(f.ocr_cuenta_destino || '').replace(/\\D/g, '').slice(-4)\n  || String(f.cuenta_mov || '').replace(/\\D/g, '').slice(-4); // respaldo: cuenta del movimiento bancario ya conciliado\nconst metodo = cuentasMeup.includes(ult4) ? ult4 : '';\nconst motivos = [];\nif (!(valor > 0)) motivos.push('no se leyó el valor');\nif (!compra) motivos.push('falta el ID de la compra');\nelse if (!f.compra_existe) motivos.push('la compra ' + compra + ' aún no existe en Supabase (¿falta el sync de Symphony?)');\nif (!fecha) motivos.push('no se leyó la fecha');\nif (f.ocr_confianza !== 'ALTA') motivos.push('el OCR tiene confianza ' + (f.ocr_confianza || 'desconocida') + ' (revisar a mano)');\nif (!metodo) motivos.push('no pude identificar la cuenta de MeUp que recibió el pago');\nconst duplicado = num(f.ya_enviados) > 0; // misma compra + valor + fecha ya enviados con otro comprobante\nconst ok = motivos.length === 0 && !duplicado;\nreturn [{ json: {\n  id_doc: f.id_doc, ok,\n  estado: duplicado ? 'DUPLICADO' : (ok ? 'LISTO' : 'PENDIENTE_DATOS'),\n  motivos,\n  activo: String(f.activo).toLowerCase() === 'true',\n  payload: { compra_id: compra || null, valor, fecha, metodo_pago: metodo }\n} }];"
+      },
+      "id": "ns4",
+      "name": "Preparar pago Symphony",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "ns5",
+      "name": "¿Datos completos?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2860,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "leftValue": "={{ $json.activo }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "ns6",
+      "name": "¿Envío a Symphony activo?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3080,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "update comprobantes_wa\nset symphony_estado = 'ENVIANDO', symphony_payload = $2::jsonb, updated_at = now()\nwhere id_doc = $1::text\n  and (symphony_estado is null or symphony_estado in ('ERROR', 'PENDIENTE_DATOS', 'SIMULADO'))\nreturning id_doc;",
+        "options": {
+          "queryReplacement": "={{ [$json.id_doc, JSON.stringify($json.payload)] }}"
+        }
+      },
+      "id": "ns7",
+      "name": "Reservar envío (antidoble envío)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3300,
+        380
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REEMPLAZAR_CRED_POSTGRES",
+          "name": "Supabase MeUp Finanzas"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "leftValue": "={{ !!$json.id_doc }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      },
+      "id": "ns8",
+      "name": "¿Reservado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3520,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://meup.co/webhook/pago-compra",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Preparar pago Symphony').first().json.payload) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "ns9",
+      "name": "Enviar pago a Symphony (webhook)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3740,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Junta los tres desenlaces (pendiente de datos / modo prueba / respuesta de Symphony) en un solo registro.\nconst prep = $('Preparar pago Symphony').first().json;\nconst inp = $input.first().json;\nconst p = prep.payload;\nconst money = '$' + Number(p.valor || 0).toLocaleString('es-CO');\nlet estado, texto, nota = '', http = '', respuesta = '';\nif (!prep.ok) {\n  estado = prep.estado;\n  if (estado === 'DUPLICADO') {\n    texto = 'ℹ️ ' + prep.id_doc + ': este pago ya se envió antes a Symphony (misma compra, valor y fecha). No se reenvía.';\n  } else {\n    texto = '⚠️ ' + prep.id_doc + ': no envié el pago a Symphony — ' + prep.motivos.join('; ') + '.';\n    nota = prep.motivos.join('; ');\n  }\n} else if (inp.statusCode === undefined && inp.error === undefined) {\n  estado = 'SIMULADO';\n  texto = '🧪 Modo prueba: el pago de la compra ' + p.compra_id + ' (' + money + ', cuenta ' + p.metodo_pago + ') quedó listo pero NO se envió a Symphony.';\n} else {\n  const code = Number(inp.statusCode);\n  http = isNaN(code) ? '' : String(code);\n  const body = typeof inp.body === 'string' ? inp.body : JSON.stringify(inp.body !== undefined ? inp.body : (inp.error || ''));\n  respuesta = String(body || '').slice(0, 500);\n  if (code >= 200 && code < 300) {\n    estado = 'ENVIADO';\n    texto = '📤 Pago enviado a Symphony · compra ' + p.compra_id + ' · ' + money + ' · cuenta ' + p.metodo_pago;\n  } else {\n    estado = 'ERROR';\n    texto = '❌ Symphony no aceptó el pago de la compra ' + p.compra_id + ' (' + money + ')' + (http ? ' — HTTP ' + http : '') + '. El comprobante ' + prep.id_doc + ' queda para revisar.';\n    nota = 'Symphony ' + (http || 'sin respuesta') + ': ' + respuesta.slice(0, 120);\n  }\n}\nreturn [{ json: { id_doc: prep.id_doc, estado, http, respuesta, nota, texto, payload_json: JSON.stringify(p) } }];"
+      },
+      "id": "ns10",
+      "name": "Resolver envío Symphony",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3960,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "update comprobantes_wa\nset symphony_estado = $2::text,\n    symphony_enviado_at = case when $2::text = 'ENVIADO' then now() else symphony_enviado_at end,\n    symphony_http = nullif($3::text, '')::integer,\n    symphony_respuesta = nullif(left($4::text, 500), ''),\n    symphony_payload = nullif($5::text, '')::jsonb,\n    notas = case when $6::text <> '' then left(coalesce(notas, '') || ' | Symphony: ' || $6::text, 500) else notas end,\n    updated_at = now()\nwhere id_doc = $1::text and symphony_estado is distinct from 'ENVIADO';",
+        "options": {
+          "queryReplacement": "={{ [$json.id_doc, $json.estado, $json.http, $json.respuesta, $json.payload_json, $json.nota] }}"
+        }
+      },
+      "id": "ns11",
+      "name": "Registrar resultado Symphony",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        4180,
+        560
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "REEMPLAZAR_CRED_POSTGRES",
+          "name": "Supabase MeUp Finanzas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "-5363971034",
+        "text": "={{ $('Resolver envío Symphony').first().json.texto }}",
+        "additionalFields": {
+          "parseMode": "None",
+          "appendAttribution": false
+        }
+      },
+      "id": "ns12",
+      "name": "Avisar resultado Symphony",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        4400,
+        560
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REEMPLAZAR_CRED_TELEGRAM",
+          "name": "Telegram MeUp Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## Rama: pago de cliente → Symphony\nCuando un COMPROBANTE_PAGO del grupo PAGOS ya tiene su ID de compra (en el caption, o en el mensaje que llega después), se envía a Symphony:\nPOST https://meup.co/webhook/pago-compra\n{\"compra_id\": 1234, \"valor\": 1500000, \"fecha\": \"2026-11-05\", \"metodo_pago\": \"8985\"}\n\n· metodo_pago = últimos 4 dígitos de la cuenta de MeUp que recibió el pago (debe existir en CAT_BANCOS).\n· Solo se envía con OCR de confianza ALTA y todos los datos completos; si no, queda symphony_estado = PENDIENTE_DATOS y el grupo recibe el motivo.\n· Antidoble envío: se 'reserva' el comprobante (ENVIANDO) antes del POST, y no se reenvía la misma compra+valor+fecha.\n· Interruptor: config SYMPHONY_PAGOS_ACTIVO. En 'false' (por defecto) todo corre pero NO se llama al webhook (estado SIMULADO).\n· Sin reintento automático del POST a propósito (podría duplicar el pago en Symphony). Los ERROR se revisan a mano.\nEstados en comprobantes_wa.symphony_estado: ENVIANDO · ENVIADO · ERROR · PENDIENTE_DATOS · SIMULADO · DUPLICADO",
+        "height": 380,
+        "width": 520
+      },
+      "id": "note-symphony",
+      "name": "Nota pago → Symphony",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2200,
+        760
+      ]
     }
   ],
   "connections": {
@@ -805,6 +1072,11 @@
             "node": "Confirmar vínculo",
             "type": "main",
             "index": 0
+          },
+          {
+            "node": "ID para Symphony (vínculo)",
+            "type": "main",
+            "index": 0
           }
         ]
       ]
@@ -838,6 +1110,11 @@
             "node": "Confirmar recepción al grupo",
             "type": "main",
             "index": 0
+          },
+          {
+            "node": "ID para Symphony (registro)",
+            "type": "main",
+            "index": 0
           }
         ]
       ]
@@ -858,6 +1135,142 @@
         [
           {
             "node": "Registrar en COMPROBANTES_WA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ID para Symphony (registro)": {
+      "main": [
+        [
+          {
+            "node": "Leer pago para Symphony",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ID para Symphony (vínculo)": {
+      "main": [
+        [
+          {
+            "node": "Leer pago para Symphony",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Leer pago para Symphony": {
+      "main": [
+        [
+          {
+            "node": "Preparar pago Symphony",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar pago Symphony": {
+      "main": [
+        [
+          {
+            "node": "¿Datos completos?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Datos completos?": {
+      "main": [
+        [
+          {
+            "node": "¿Envío a Symphony activo?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Resolver envío Symphony",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Envío a Symphony activo?": {
+      "main": [
+        [
+          {
+            "node": "Reservar envío (antidoble envío)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Resolver envío Symphony",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reservar envío (antidoble envío)": {
+      "main": [
+        [
+          {
+            "node": "¿Reservado?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Reservado?": {
+      "main": [
+        [
+          {
+            "node": "Enviar pago a Symphony (webhook)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Enviar pago a Symphony (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Resolver envío Symphony",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolver envío Symphony": {
+      "main": [
+        [
+          {
+            "node": "Registrar resultado Symphony",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Registrar resultado Symphony": {
+      "main": [
+        [
+          {
+            "node": "Avisar resultado Symphony",
             "type": "main",
             "index": 0
           }

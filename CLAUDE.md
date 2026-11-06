@@ -550,3 +550,19 @@ Ver `docs/04_PLAN_IMPLEMENTACION_PASO_A_PASO.md` para el detalle histórico y
   `ocurrencia` en el próximo extracto); la compra 17576 tiene una segunda fila (Seal Line, sin OC) en
   `PENDIENTE`, por confirmar; decidir denominador de `rentabilidad_pct` (ingreso sin IVA) y IVA no descontable con la contadora;
   "resumen de proveedores" en Lovable: Milena reportó que no muestra la compra 17576 (pantalla por identificar).
+
+## Pago de cliente → Symphony (6 nov 2026, rama nueva de WF-01, SIN ACTIVAR)
+
+- Cuando un `COMPROBANTE_PAGO` del grupo PAGOS ya tiene su ID de compra (en el caption o en el mensaje que
+  llega después), WF-01 hace `POST https://meup.co/webhook/pago-compra` con
+  `{"compra_id", "valor", "fecha", "metodo_pago"}`. `metodo_pago` = últimos 4 dígitos de la cuenta de MeUp que
+  recibió el pago (8985, 3762, 4335, 6614, 9030, de `cat_bancos.codigo`); sale de `ocr_cuenta_destino` o, de
+  respaldo, de la cuenta del movimiento bancario ya conciliado (`id_mov_match`).
+- Solo envía con OCR de confianza ALTA y datos completos; si no, `symphony_estado = PENDIENTE_DATOS` y el grupo
+  recibe el motivo. Antidoble envío: reserva (`ENVIANDO`) antes del POST y no reenvía misma compra+valor+fecha.
+  Sin reintento automático del POST a propósito. Estados: ENVIANDO · ENVIADO · ERROR · PENDIENTE_DATOS ·
+  SIMULADO · DUPLICADO (migración 0014, columnas `symphony_*` en `comprobantes_wa`).
+- Interruptor `config.SYMPHONY_PAGOS_ACTIVO` (arranca en `false` = modo prueba, estado SIMULADO, no llama al
+  webhook). Activar: `update config set valor='true', updated_at=now() where parametro='SYMPHONY_PAGOS_ACTIVO';`
+- Pendiente: confirmar con quien administra el webhook si requiere token/cabecera de autenticación y qué responde
+  (hoy se asume HTTP 2xx = aceptado); barrido para reenviar `PENDIENTE_DATOS`/`ERROR` cuando se concilie el banco.
